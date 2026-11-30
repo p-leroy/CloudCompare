@@ -36,7 +36,6 @@
 
 class ccPolyline;
 class ccMesh;
-class QOpenGLBuffer;
 class ccProgressDialog;
 class ccPointCloudLOD;
 
@@ -254,6 +253,15 @@ class QCC_DB_LIB_API ccPointCloud : public CCCoreLib::PointCloudTpl<ccGenericPoi
 		if (size() < capacity())
 			resize(size());
 	}
+
+	//! Makes sure that the colors, normals, scalar fields and waveforms have one value per point
+	/** Arrays of the wrong size should not happen, but they make CC crash later (e.g. when
+	    cloning or segmenting the cloud). The missing values are set to white colors, (0,0,0)
+	    normals, NaN scalar values or empty waveforms, and the extra values are removed.
+	    A warning is issued for each fixed array.
+	    \return whether all the arrays already had the right size
+	**/
+	bool fixPerPointArraySizes();
 
   public:
 	//! Returns a shared pointer to the scalar field at the given index
@@ -515,6 +523,16 @@ class QCC_DB_LIB_API ccPointCloud : public CCCoreLib::PointCloudTpl<ccGenericPoi
 
 	//! Clears all associated FWF data
 	void clearFWFData();
+
+  public: // X-ray rendering
+	//! Returns whether X-ray display is enabled or not.
+	bool isXRayEnabled() const;
+	//! Sets whether X-ray display is enabled or not.
+	void setXRayEnabled(bool enabled);
+	//! Returns the X-ray exposure override (or NaN if none).
+	double xRayExposureOverride() const;
+	//! Sets the X-ray exposure override (NaN to disable).
+	void setXRayExposureOverride(double value);
 
   public: // other methods
 	//! Returns the cloud gravity center

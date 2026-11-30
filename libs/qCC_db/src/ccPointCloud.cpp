@@ -38,6 +38,8 @@
 #include "../include/ccPointCloudLOD.h"
 #include "../include/ccPolyline.h"
 #include "../include/ccProgressDialog.h"
+#include "../include/ccXRayDrawScope.h"
+#include "../include/ccXRayExposure.h"
 
 // CCCoreLib
 #include <GeometricalAnalysisTools.h>
@@ -47,8 +49,6 @@
 // Qt
 #include <QCoreApplication>
 #include <QElapsedTimer>
-#include <QOpenGLShaderProgram>
-#include <QSettings>
 
 // System
 #include <algorithm>
@@ -56,7 +56,9 @@
 #include <memory>
 #include <queue>
 
-static const char s_deviationSFName[] = "Deviation";
+static const char s_deviationSFName[]              = "Deviation";
+static const char s_xRayEnabledMetaData[]          = "CloudCompare.XRay.Enabled";
+static const char s_xRayExposureOverrideMetaData[] = "CloudCompare.XRay.ExposureOverride";
 
 // 'Draw normals' shader program
 static QSharedPointer<QOpenGLShaderProgram> s_programDrawNormals;
@@ -726,7 +728,9 @@ ccPointCloud* ccPointCloud::cloneThis(ccPointCloud* destCloud /*=nullptr*/, bool
 
 	result->setVisible(isVisible());
 	if (!destCloud)
+	{
 		result->setDisplay(getDisplay());
+	}
 
 	result->append(this, 0, ignoreChildren); // there was (virtually) no point before
 
@@ -1657,6 +1661,81 @@ bool ccPointCloud::resize(unsigned newNumberOfPoints)
 	       && (!hasColors() || m_rgbaColors->currentSize() == newNumberOfPoints)
 	       && (!hasNormals() || m_normals->currentSize() == newNumberOfPoints)
 	       && (!hasFWF() || m_fwfWaveforms.size() == newNumberOfPoints);
+}
+
+bool ccPointCloud::fixPerPointArraySizes()
+{
+	const unsigned pointCount     = size();
+	bool           sizesWereValid = true;
+
+	// warns that an array doesn't have one value per point (before it gets fixed)
+	auto warnWrongSize = [&](const QString& arrayName, size_t arraySize, const char* missingValues)
+	{
+		sizesWereValid = false;
+		ccLog::Warning(QString("[ccPointCloud] Cloud '%1' has %2 %3 for %4 points: %5")
+		                   .arg(getName())
+		                   .arg(arraySize)
+		                   .arg(arrayName)
+		                   .arg(pointCount)
+		                   .arg(arraySize < pointCount ? QString("the missing ones are %1").arg(missingValues) : QString("the extra ones are removed")));
+	};
+
+	if (hasColors() && m_rgbaColors->currentSize() != pointCount)
+	{
+		warnWrongSize("colors", m_rgbaColors->currentSize(), "set to white");
+		if (!m_rgbaColors->resizeSafe(pointCount, true, &ccColor::white))
+		{
+			ccLog::Warning("[ccPointCloud] Not enough memory: the colors are removed");
+			unallocateColors();
+		}
+		colorsHaveChanged();
+	}
+
+	if (hasNormals() && m_normals->currentSize() != pointCount)
+	{
+		warnWrongSize("normals", m_normals->currentSize(), "set to (0,0,0)");
+		static const CompressedNormType s_nullNormal = ccNormalCompressor::NULL_NORM_CODE;
+		if (!m_normals->resizeSafe(pointCount, true, &s_nullNormal))
+		{
+			ccLog::Warning("[ccPointCloud] Not enough memory: the normals are removed");
+			unallocateNorms();
+		}
+		normalsHaveChanged();
+	}
+
+	for (unsigned i = 0; i < getNumberOfScalarFields();)
+	{
+		CCCoreLib::ScalarField::Shared sf = getScalarField(static_cast<int>(i));
+		if (sf->currentSize() != pointCount)
+		{
+			warnWrongSize(QString("values in scalar field '%1'").arg(QString::fromStdString(sf->getName())), sf->currentSize(), "set to NaN");
+			colorsHaveChanged(); // in case it's the displayed scalar field
+			if (!sf->resizeSafe(pointCount, true, CCCoreLib::NAN_VALUE))
+			{
+				ccLog::Warning(QString("[ccPointCloud] Not enough memory: the scalar field '%1' is removed").arg(QString::fromStdString(sf->getName())));
+				deleteScalarField(static_cast<int>(i));
+				continue;
+			}
+			sf->computeMinAndMax();
+		}
+		++i;
+	}
+
+	if (!m_fwfWaveforms.empty() && m_fwfWaveforms.size() != pointCount)
+	{
+		warnWrongSize("waveforms", m_fwfWaveforms.size(), "left empty");
+		try
+		{
+			m_fwfWaveforms.resize(pointCount, ccWaveform(0));
+		}
+		catch (const std::bad_alloc&)
+		{
+			ccLog::Warning("[ccPointCloud] Not enough memory: the waveforms are removed");
+			clearFWFData();
+		}
+	}
+
+	return sizesWereValid;
 }
 
 void ccPointCloud::showSFColorsScale(bool state)
@@ -3434,7 +3513,15 @@ void ccPointCloud::drawMeOnly(CC_DRAW_CONTEXT& context)
 	assert(!glParams.showSF || hasDisplayedScalarField());
 
 	// color-based entity picking
-	bool         entityPickingMode = MACRO_EntityPicking(context);
+	bool        entityPickingMode = MACRO_EntityPicking(context);
+	bool        xRayPass          = (context.drawingFlags & CC_DRAW_XRAY_PASS) && !entityPickingMode;
+	const auto* xRayState         = xRayPass ? ccXRayDrawScope::Current(context) : nullptr;
+	bool        xRayEnabled       = xRayState != nullptr;
+	if (xRayPass)
+	{
+		// X-ray accumulates color/density, without directional surface lighting.
+		glParams.showNorms = false;
+	}
 	ccColor::Rgb pickingColor;
 	if (entityPickingMode)
 	{
@@ -3457,7 +3544,18 @@ void ccPointCloud::drawMeOnly(CC_DRAW_CONTEXT& context)
 
 	// L.O.D. display
 	DisplayDesc toDisplay(0, size());
-	if (!entityPickingMode)
+	if (xRayPass)
+	{
+		// The X-ray pass is rebuilt each frame. Use uniform sampling while
+		// moving instead of advancing the ordinary clouds' progressive LOD cycle.
+		if (context.decimateCloudOnMove && m_useLODRendering && context.minLODPointCount)
+		{
+			const unsigned step = 1 + (toDisplay.count - 1) / context.minLODPointCount;
+			// Keep all attribute strides within OpenGL's portable 2048-byte limit.
+			toDisplay.decimStep = std::min<unsigned>(step, 2048 / (3 * sizeof(PointCoordinateType)));
+		}
+	}
+	else if (!entityPickingMode)
 	{
 		if (context.decimateCloudOnMove
 		    && m_useLODRendering
@@ -3613,12 +3711,8 @@ void ccPointCloud::drawMeOnly(CC_DRAW_CONTEXT& context)
 	if (context.drawRoundedPoints)
 	{
 		// DGM: alpha/blending doesn't work well because it creates a halo around points with a potentially wrong color (due to the display order)
-		// glFunc->glDisable(GL_BLEND);
+		glFunc->glBlendFuncSeparate(GL_ONE, GL_ZERO, GL_ZERO, GL_ONE);
 		glFunc->glEnable(GL_POINT_SMOOTH);
-		// glFunc->glEnable(GL_ALPHA_TEST);
-		// glFunc->glAlphaFunc(GL_GREATER, 0.5);
-		// glFunc->glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-		// glFunc->glEnable(GL_BLEND);
 	}
 
 	// custom point size?
@@ -3644,7 +3738,7 @@ void ccPointCloud::drawMeOnly(CC_DRAW_CONTEXT& context)
 
 		// by default, we'll try to use a composite GLSL program (if possible)
 		QSharedPointer<QOpenGLShaderProgram> prog;
-		if ((false == s_normalLUTTextureFailed)
+		if ((xRayEnabled || false == s_normalLUTTextureFailed)
 		    && (false == s_globalVBOCreationFailed))
 		{
 			int attributes = ccGLSL::ATTR_POS_FLAG; // ccGLSL::ATTR_POS_FLAG == 0
@@ -3667,6 +3761,10 @@ void ccPointCloud::drawMeOnly(CC_DRAW_CONTEXT& context)
 			if (entityPickingMode)
 			{
 				attributes |= ccGLSL::ATTR_PICK_FLAG;
+			}
+			else if (xRayEnabled)
+			{
+				attributes |= ccGLSL::ATTR_XRAY_FLAG;
 			}
 
 			prog = ccGLSL::BuildDisplayProgram(glFunc, attributes, glParams.showSF ? m_currentDisplayedScalarField.get() : nullptr);
@@ -3735,8 +3833,94 @@ void ccPointCloud::drawMeOnly(CC_DRAW_CONTEXT& context)
 			}
 		}
 
-		bool displayDone = false;
-		bool useProgram  = (nullptr != prog);
+		bool  displayDone  = false;
+		bool  useProgram   = (nullptr != prog);
+		float xRayStrength = 0.0f;
+		if (xRayEnabled)
+		{
+			if (xRayState->reverse())
+			{
+				glFunc->glBlendFuncSeparate(GL_ZERO, GL_SRC_COLOR, GL_ZERO, GL_ONE);
+			}
+			else
+			{
+				glFunc->glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_COLOR, GL_ZERO, GL_ONE);
+			}
+
+			ccGLCameraParameters camera;
+			glFunc->glGetDoublev(GL_MODELVIEW_MATRIX, camera.modelViewMat.data());
+			glFunc->glGetDoublev(GL_PROJECTION_MATRIX, camera.projectionMat.data());
+			double       areaRatio = 1.0;
+			const ccBBox box       = getOwnBB();
+			if (box.isValid())
+			{
+				areaRatio = ccXRayExposure::ProjectedAreaRatio(box.minCorner(),
+				                                               box.maxCorner(),
+				                                               camera.modelViewMat,
+				                                               camera.projectionMat);
+			}
+
+			double exposure         = xRayState->exposure();
+			double exposureOverride = xRayExposureOverride();
+			if (!std::isnan(exposureOverride))
+			{
+				exposure = exposureOverride;
+			}
+			xRayStrength = toDisplay.decimStep * ccXRayExposure::Strength(areaRatio, exposure);
+		}
+
+		if (xRayEnabled && !useProgram)
+		{
+			// Keep the cloud visible even when its accelerated shader/VBO setup fails.
+			static bool s_warned = false;
+			if (!s_warned)
+			{
+				ccLog::Warning("[X-ray] Using the slower point rendering fallback.");
+				s_warned = true;
+			}
+			glFunc->glUseProgram(0);
+			ccColor::Rgbaf baseColor;
+			glFunc->glGetFloatv(GL_CURRENT_COLOR, baseColor.rgba);
+			glFunc->glBegin(GL_POINTS);
+			for (unsigned j = 0; j < size(); j += toDisplay.decimStep)
+			{
+				if (visTableEnabled && m_pointsVisibility[j] != CCCoreLib::POINT_VISIBLE)
+				{
+					continue;
+				}
+				ccColor::Rgbaf color = baseColor;
+				if (glParams.showSF)
+				{
+					const ccColor::Rgb* rgb = m_currentDisplayedScalarField->getValueColor(j);
+					if (!rgb)
+					{
+						if (!visTableEnabled)
+						{
+							continue;
+						}
+						rgb = &ccColor::lightGreyRGB;
+					}
+					color = ccColor::ToRgbaf(*rgb);
+				}
+				else if (glParams.showColors)
+				{
+					const ccColor::Rgba& rgba = m_rgbaColors->getValue(j);
+					color                     = ccColor::ToRgbaf(rgba);
+				}
+
+				for (unsigned c = 0; c < 3; ++c)
+				{
+					color.rgba[c] = xRayState->reverse()
+					                    ? 1.0f - std::clamp((1.0f - color.rgba[c]) * xRayStrength, 0.0f, 1.0f) * color.a
+					                    : std::clamp(color.rgba[c] * xRayStrength, 0.0f, 1.0f) * color.a;
+				}
+				glFunc->glColor4fv(color.rgba);
+				ccGL::Vertex3v(glFunc, m_points[j].u);
+			}
+			glFunc->glEnd();
+			glFunc->glPopAttrib();
+			return;
+		}
 
 		if (!useProgram) // no program available
 		{
@@ -3992,6 +4176,12 @@ void ccPointCloud::drawMeOnly(CC_DRAW_CONTEXT& context)
 				assert(prog);
 				prog->bind();
 
+				if (xRayEnabled)
+				{
+					prog->setUniformValue("uXRayStrength", xRayStrength);
+					prog->setUniformValue("uXRayReverse", xRayState->reverse());
+				}
+
 				if (glParams.showNorms)
 				{
 					ccGLSL::SetLightUniforms(glFunc, prog.data());
@@ -4198,7 +4388,7 @@ void ccPointCloud::drawMeOnly(CC_DRAW_CONTEXT& context)
 
 	glFunc->glPopAttrib(); // GL_LIGHTING_BIT | GL_COLOR_BUFFER_BIT | GL_TRANSFORM_BIT | GL_POINT_BIT --> will switch the light off
 
-	if (m_normalsDrawnAsLines)
+	if (m_normalsDrawnAsLines && !xRayPass)
 	{
 		drawNormalsAsLines(context);
 	}
@@ -5604,7 +5794,6 @@ bool ccPointCloud::fromFile_MeOnly(QFile& in, LoadingContext& context)
 				m_fwfDescriptors.clear();
 				return ReadError();
 			}
-			assert(waveformCount >= size());
 			try
 			{
 				m_fwfWaveforms.resize(waveformCount);
@@ -5656,6 +5845,9 @@ bool ccPointCloud::fromFile_MeOnly(QFile& in, LoadingContext& context)
 			}
 		}
 	}
+
+	// the file may have been saved with per-point arrays of the wrong size (e.g. because of #2542)
+	fixPerPointArraySizes();
 
 	// notifyGeometryUpdate(); //FIXME: we can't call it now as the dependent 'pointers' are not valid yet!
 
@@ -7596,5 +7788,45 @@ void ccPointCloud::Grid::updateMinAndMaxValidIndexes()
 			// empty grid!
 			minValidIndex = 0;
 		}
+	}
+}
+
+bool ccPointCloud::isXRayEnabled() const
+{
+	// Metadata preserves BIN compatibility and cloning.
+	return getMetaData(s_xRayEnabledMetaData).toBool();
+}
+
+void ccPointCloud::setXRayEnabled(bool enabled)
+{
+	// Metadata preserves BIN compatibility and cloning.
+	if (enabled)
+		setMetaData(s_xRayEnabledMetaData, true);
+	else
+		removeMetaData(s_xRayEnabledMetaData);
+}
+
+double ccPointCloud::xRayExposureOverride() const
+{
+	bool   valid = false;
+	double value = 0.0;
+
+	if (hasMetaData(s_xRayExposureOverrideMetaData))
+	{
+		value = getMetaData(s_xRayExposureOverrideMetaData).toDouble(&valid);
+	}
+
+	return valid && std::isfinite(value) ? value : std::numeric_limits<double>::quiet_NaN();
+}
+
+void ccPointCloud::setXRayExposureOverride(double value)
+{
+	if (std::isnan(value))
+	{
+		removeMetaData(s_xRayExposureOverrideMetaData);
+	}
+	else
+	{
+		setMetaData(s_xRayExposureOverrideMetaData, value);
 	}
 }

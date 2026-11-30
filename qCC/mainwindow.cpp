@@ -4050,6 +4050,8 @@ void MainWindow::doActionRegister()
 		parameters.maxThreadCount          = rDlg.getMaxThreadCount();
 		parameters.useC2MSignedDistances   = rDlg.useC2MSignedDistances(parameters.robustC2MSignedDistances);
 		parameters.normalsMatching         = rDlg.normalsMatchingOption();
+		parameters.errorMetric             = rDlg.errorMetric();
+		parameters.robustWeighting         = rDlg.robustWeighting();
 
 		if (parameters.adjustScale)
 		{
@@ -4078,10 +4080,25 @@ void MainWindow::doActionRegister()
 	                             parameters,
 	                             useDataSFAsWeights,
 	                             useModelSFAsWeights,
-	                             this))
+	                             this,
+	                             true))
 	{
-		QString rmsString           = tr("Final RMS*: %1 (computed on %2 points)").arg(finalError).arg(finalPointCount);
-		QString rmsDisclaimerString = tr("(* RMS is potentially weighted, depending on the selected options)");
+		bool    pointToPlane    = (parameters.errorMetric == CCCoreLib::ICPRegistrationTools::POINT_TO_PLANE);
+		bool    robustWeighting = (parameters.robustWeighting != CCCoreLib::ICPRegistrationTools::NO_ROBUST_WEIGHTING);
+		QString rmsString       = tr("Final RMS*: %1 (computed on %2 points)").arg(finalError).arg(finalPointCount);
+		QString rmsDisclaimerString;
+		if (robustWeighting)
+		{
+			rmsDisclaimerString = (pointToPlane
+			                           ? tr("(* weighted RMS of the point-to-plane distances: with robust weighting, the outliers count less, so it can't be compared with the RMS of a registration without it)")
+			                           : tr("(* weighted RMS: with robust weighting, the outliers count less, so it can't be compared with the RMS of a registration without it)"));
+		}
+		else
+		{
+			rmsDisclaimerString = (pointToPlane
+			                           ? tr("(* RMS of the point-to-plane distances, potentially weighted depending on the selected options)")
+			                           : tr("(* RMS is potentially weighted, depending on the selected options)"));
+		}
 		ccLog::Print(QString("[Register] ") + rmsString);
 		ccLog::Print(QString("[Register] ") + rmsDisclaimerString);
 
@@ -4118,6 +4135,33 @@ void MainWindow::doActionRegister()
 		QString overlapString = tr("Theoretical overlap: %1%").arg(static_cast<int>(parameters.finalOverlapRatio * 100));
 		ccLog::Print(QString("[Register] ") + overlapString);
 		summary << overlapString;
+
+		// error metric and robust weighting
+		{
+			QString metricString = tr("Error metric: %1").arg(pointToPlane ? tr("point-to-plane") : tr("point-to-point"));
+			ccLog::Print(QString("[Register] ") + metricString);
+			summary << metricString;
+
+			QString weightingName;
+			switch (parameters.robustWeighting)
+			{
+			case CCCoreLib::ICPRegistrationTools::HUBER_WEIGHTING:
+				weightingName = tr("Huber");
+				break;
+			case CCCoreLib::ICPRegistrationTools::CAUCHY_WEIGHTING:
+				weightingName = tr("Cauchy");
+				break;
+			case CCCoreLib::ICPRegistrationTools::TUKEY_WEIGHTING:
+				weightingName = tr("Tukey");
+				break;
+			default:
+				weightingName = tr("none");
+				break;
+			}
+			QString weightingString = tr("Robust weighting: %1").arg(weightingName);
+			ccLog::Print(QString("[Register] ") + weightingString);
+			summary << weightingString;
+		}
 
 		summary << "----------------";
 		summary << tr("This report has been output to Console (F8)");
@@ -4795,6 +4839,8 @@ void MainWindow::doActionCutPursuit()
 				componentCount = PCP::Partition::LabelCutPursuitComponents(pc,
 				                                                           params,
 				                                                           componentLabels,
+																		   nullptr,
+																		   nullptr,
 				                                                           &pDlg,
 				                                                           theOctree.data());
 
@@ -7789,6 +7835,8 @@ void MainWindow::showDisplaySettings()
 	displayOptionsDlg.exec();
 
 	disconnect(&displayOptionsDlg);
+
+	updatePropertiesView(); // some properties may have changed (e.g. label marker size, default x-ray exposure, etc.)
 }
 
 void MainWindow::doActionRenderToFile()
@@ -9184,9 +9232,10 @@ void MainWindow::doShowPrimitiveFactory()
 
 void MainWindow::doComputeGeometricFeature()
 {
-	static ccLibAlgorithms::GeomCharacteristicSet s_selectedCharacteristics;
-	static CCVector3                              s_upDir(0, 0, 1);
-	static bool                                   s_upDirDefined = false;
+	// semi-persistent parameters
+	static ccLibAlgorithms::GeomCharacteristicWithSubOptionSet s_selectedCharacteristics;
+	static CCVector3                                           s_upDir(0, 0, 1);
+	static bool                                                s_upDirDefined = false;
 
 	ccGeomFeaturesDlg gfDlg(this);
 	double            radius = ccLibAlgorithms::GetDefaultCloudKernelSize(m_selectedEntities);
@@ -9200,7 +9249,9 @@ void MainWindow::doComputeGeometricFeature()
 	}
 
 	if (!gfDlg.exec())
+	{
 		return;
+	}
 
 	radius = gfDlg.getRadius();
 	if (!gfDlg.getSelectedFeatures(s_selectedCharacteristics))
@@ -9208,7 +9259,6 @@ void MainWindow::doComputeGeometricFeature()
 		ccLog::Error(tr("Not enough memory!"));
 		return;
 	}
-
 	CCVector3* upDir = gfDlg.getUpDirection();
 
 	// remember semi-persistent parameters
@@ -9218,7 +9268,11 @@ void MainWindow::doComputeGeometricFeature()
 		s_upDir = *upDir;
 	}
 
-	ccLibAlgorithms::ComputeGeomCharacteristics(s_selectedCharacteristics, static_cast<PointCoordinateType>(radius), m_selectedEntities, upDir, this);
+	ccLibAlgorithms::ComputeGeomCharacteristics(s_selectedCharacteristics,
+	                                            static_cast<PointCoordinateType>(radius),
+	                                            m_selectedEntities,
+	                                            /*roughnessUpDir=*/upDir,
+	                                            /*parent=*/this);
 
 	refreshAll();
 	updateUI();

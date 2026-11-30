@@ -115,6 +115,9 @@ AsciiOpenDlg::AsciiOpenDlg(QWidget* parent)
     , m_averageLineSize(-1.0)
     , m_stream(nullptr)
     , m_columnsCount(0)
+    , m_confirmWideFile(false)
+    , m_wideFileAnswered(false)
+    , m_wideFileAccepted(false)
 {
 	m_ui->setupUi(this);
 
@@ -145,10 +148,11 @@ AsciiOpenDlg::AsciiOpenDlg(QWidget* parent)
 
 AsciiOpenDlg::~AsciiOpenDlg() = default;
 
-bool AsciiOpenDlg::setInput(const QString& filename, QTextStream* stream /*=nullptr*/)
+bool AsciiOpenDlg::setInput(const QString& filename, QTextStream* stream /*=nullptr*/, bool confirmWideFile /*=false*/)
 {
-	m_filename = filename;
-	m_stream   = stream;
+	m_filename        = filename;
+	m_stream          = stream;
+	m_confirmWideFile = confirmWideFile;
 
 	// update title
 	m_ui->lineEditFileName->setText(m_filename);
@@ -303,9 +307,10 @@ static bool CouldBeLabel(const QString& colHeader)
 	return colHeader.contains("LABEL") || colHeader.contains("NAME");
 }
 
-static const unsigned MAX_COLUMNS          = 512; // maximum number of columns that can be handled
-static const unsigned LINES_READ_FOR_STATS = 200; // number of lines read for stats
-static const unsigned DISPLAYED_LINES      = 20;  // number of displayed lines
+static const unsigned MAX_COLUMNS          = 8192; // maximum number of columns that can be handled
+static const unsigned CONFIRM_COLUMNS      = 512;  // above this number of columns, the user is asked first (see setInput)
+static const unsigned LINES_READ_FOR_STATS = 200;  // number of lines read for stats
+static const unsigned DISPLAYED_LINES      = 20;   // number of displayed lines
 
 static unsigned X_BIT     = 1;
 static unsigned Y_BIT     = 2;
@@ -338,6 +343,7 @@ void AsciiOpenDlg::onSeparatorChange(const QString& separator)
 		m_ui->buttonWidget->setEnabled(false);
 		m_ui->tableWidget->clear();
 		m_columnType.clear();
+		m_columnSetByUser.clear();
 		return;
 	}
 
@@ -347,6 +353,7 @@ void AsciiOpenDlg::onSeparatorChange(const QString& separator)
 
 	m_headerLine.clear(); // to force re-assignation of columns!
 	m_columnType.clear();
+	m_columnSetByUser.clear();
 
 	updateTable();
 }
@@ -386,6 +393,7 @@ void AsciiOpenDlg::updateTable()
 		{
 			m_ui->tableWidget->clear();
 			m_columnType.clear();
+			m_columnSetByUser.clear();
 			return;
 		}
 		m_stream = new QTextStream(&file);
@@ -423,6 +431,7 @@ void AsciiOpenDlg::updateTable()
 	{
 		m_ui->tableWidget->clear();
 		m_columnType.clear();
+		m_columnSetByUser.clear();
 		m_columnsCount = 0;
 	}
 	m_ui->tableWidget->setRowCount(DISPLAYED_LINES + 1); //+1 for first line shifting
@@ -431,7 +440,8 @@ void AsciiOpenDlg::updateTable()
 	unsigned totalChars    = 0; // total read characters (for stats)
 	unsigned columnsCount  = 0; // max columns count per line
 	unsigned commentLines  = 0; // number of comments line skipped
-	unsigned maxPartsCount = 0; // max columns count per line, before it's clamped to MAX_COLUMNS
+	unsigned maxPartsCount = 0; // max columns count per line, before it's clamped to columnsLimit
+	unsigned columnsLimit  = (m_wideFileAnswered && !m_wideFileAccepted ? CONFIRM_COLUMNS : MAX_COLUMNS);
 
 	std::vector<bool> valueIsNumber;   // identifies columns with numbers only [mandatory]
 	std::vector<bool> valueIsBelowOne; // identifies columns with values between -1 and 1 only
@@ -464,7 +474,29 @@ void AsciiOpenDlg::updateTable()
 				unsigned rawPartsCount = static_cast<unsigned>(parts.size());
 				maxPartsCount          = std::max(rawPartsCount, maxPartsCount);
 
-				unsigned partsCount              = std::min(MAX_COLUMNS, rawPartsCount);
+				// ask the user before creating the widgets for a lot of columns (except if a layout
+				// with more than 512 columns was already applied, see 'Apply' / 'Apply all')
+				if (rawPartsCount > CONFIRM_COLUMNS
+				    && m_confirmWideFile
+				    && !m_wideFileAnswered
+				    && !(s_asciiOpenContext && s_asciiOpenContext->sequence.size() > CONFIRM_COLUMNS))
+				{
+					m_wideFileAnswered = true;
+					m_wideFileAccepted = (QMessageBox::question(this,
+					                                            tr("Many columns"),
+					                                            tr("This file seems to have %1 columns. Do you really expect more than %2 columns?\nCreating them all may take a while.")
+					                                                .arg(rawPartsCount)
+					                                                .arg(CONFIRM_COLUMNS),
+					                                            QMessageBox::Yes | QMessageBox::No,
+					                                            QMessageBox::No)
+					                      == QMessageBox::Yes);
+					if (!m_wideFileAccepted)
+					{
+						columnsLimit = CONFIRM_COLUMNS;
+					}
+				}
+
+				unsigned partsCount              = std::min(columnsLimit, rawPartsCount);
 				bool     columnCountHasIncreased = (partsCount > columnsCount);
 
 				// do we need to add one or several new columns?
@@ -589,12 +621,12 @@ void AsciiOpenDlg::updateTable()
 	}
 
 	// warn the user if some columns can't be handled (and would be silently ignored otherwise)
-	if (maxPartsCount > MAX_COLUMNS)
+	if (maxPartsCount > columnsLimit)
 	{
 		QString warning = tr("This file has %1 columns, but only the first %2 can be loaded. The remaining %3 column(s) will be ignored.")
 		                      .arg(maxPartsCount)
-		                      .arg(MAX_COLUMNS)
-		                      .arg(maxPartsCount - MAX_COLUMNS);
+		                      .arg(columnsLimit)
+		                      .arg(maxPartsCount - columnsLimit);
 
 		m_ui->columnsTruncatedLabel->setText(warning);
 		m_ui->columnsTruncatedLabel->setVisible(true);
@@ -607,6 +639,7 @@ void AsciiOpenDlg::updateTable()
 		m_averageLineSize = -1.0;
 		m_ui->tableWidget->clear();
 		m_columnType.clear();
+		m_columnSetByUser.clear();
 		return;
 	}
 
@@ -630,6 +663,7 @@ void AsciiOpenDlg::updateTable()
 			m_ui->tableWidget->removeColumn(--m_columnsCount);
 		if (m_columnType.size() > columnsCount)
 			m_columnType.resize(columnsCount, UNKNOWN);
+		m_columnSetByUser.resize(columnsCount, false);
 		for (unsigned i = lineCount + 1; i <= DISPLAYED_LINES; ++i)
 			m_ui->tableWidget->removeRow(i);
 	}
@@ -717,7 +751,8 @@ void AsciiOpenDlg::updateTable()
 				// once we open the file, we will get a %m_columnType with 5 values of "TEXT"
 				// then if we choose to skip the 3 first lines, we get a %valueIsNumber with 5 "true"
 				// but the %m_columnType is still with 5 values of "TEXT" which leads to the failure!
-				m_columnType[i] = UNKNOWN;
+				// (the columns set by the user are not detected again)
+				m_columnType[i] = m_columnSetByUser[i] ? VALID : UNKNOWN;
 			}
 		}
 	}
@@ -742,16 +777,50 @@ void AsciiOpenDlg::updateTable()
 		else if (!hadValidHeader)
 		{
 			m_ui->extractSFNamesFrom1stLineCheckBox->setChecked(true);
-			for (ColumnType& type : m_columnType)
-			{
-				if (type != TEXT)
-					type = UNKNOWN;
-			}
-			// std::fill(m_columnType.begin(), m_columnType.end(), UNKNOWN); //if the header has changed, we force update of all columns!
 		}
 
 		// first with the help of the header (if any)
 		bool labelColumnAssigned = false;
+
+		// the types set by the user are already assigned
+		for (unsigned i = 0; i < columnsCount; i++)
+		{
+			QComboBox* columnHeaderWidget = static_cast<QComboBox*>(m_ui->tableWidget->cellWidget(0, i));
+			if (!m_columnSetByUser[i] || !columnHeaderWidget)
+			{
+				continue;
+			}
+			int type = columnHeaderWidget->currentIndex();
+			if (type >= ASCII_OPEN_DLG_X && type <= ASCII_OPEN_DLG_Z)
+			{
+				assignedXYZFlags |= (1u << (type - ASCII_OPEN_DLG_X));
+			}
+			else if (type >= ASCII_OPEN_DLG_NX && type <= ASCII_OPEN_DLG_NZ)
+			{
+				assignedNormFlags |= (1u << (type - ASCII_OPEN_DLG_NX));
+			}
+			else if (type >= ASCII_OPEN_DLG_R && type <= ASCII_OPEN_DLG_A)
+			{
+				assignedRGBFlags |= (1u << (type - ASCII_OPEN_DLG_R));
+			}
+			else if (type >= ASCII_OPEN_DLG_Rf && type <= ASCII_OPEN_DLG_Af)
+			{
+				assignedRGBFlags |= (1u << (type - ASCII_OPEN_DLG_Rf));
+			}
+			else if (type >= ASCII_OPEN_DLG_QuatX && type <= ASCII_OPEN_DLG_QuatZ)
+			{
+				assignedQuaternionFlags |= (1u << (type - ASCII_OPEN_DLG_QuatX));
+			}
+			else if (type == ASCII_OPEN_DLG_QuatW)
+			{
+				assignedQuaternionFlags |= W_BIT;
+			}
+			else if (type == ASCII_OPEN_DLG_Label)
+			{
+				labelColumnAssigned = true;
+			}
+		}
+
 		if (validHeader)
 		{
 			for (unsigned i = 0; i < columnsCount; i++)
@@ -928,7 +997,7 @@ void AsciiOpenDlg::updateTable()
 			{
 				if (m_columnType[i] == TEXT)
 				{
-					if (!labelColumnAssigned && columnsCount > 1 && approximateTotalLineCount < s_maxLabelCount)
+					if (!m_columnSetByUser[i] && !labelColumnAssigned && columnsCount > 1 && approximateTotalLineCount < s_maxLabelCount)
 					{
 						QComboBox* columnHeaderWidget = static_cast<QComboBox*>(m_ui->tableWidget->cellWidget(0, i));
 						assert(columnHeaderWidget);
@@ -1440,6 +1509,11 @@ void AsciiOpenDlg::columnsTypeHasChanged(int index)
 		// we found the right element
 		if (changedCombo == combo)
 		{
+			if (i < m_columnSetByUser.size())
+			{
+				m_columnSetByUser[i] = true; // this column won't be detected again when the table is refreshed
+			}
+
 			if (index == int(ASCII_OPEN_DLG_X) || index == int(ASCII_OPEN_DLG_NX) || index == int(ASCII_OPEN_DLG_R) || index == int(ASCII_OPEN_DLG_Rf) || index == int(ASCII_OPEN_DLG_QuatW))
 			{
 				// Auto select the next columns type
@@ -1572,6 +1646,8 @@ void AsciiOpenDlg::resetColumnRoles()
 			combo->setCurrentIndex(0);
 		}
 	}
+	// the columns will be detected again when the table is refreshed
+	m_columnSetByUser.assign(m_columnSetByUser.size(), false);
 
 	checkSelectedColumnsValidity();
 }

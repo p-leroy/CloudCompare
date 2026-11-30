@@ -43,6 +43,8 @@ New features:
 		- New option -OUTPUT_MATRIX_FILE {filename} for the -ICP command
 			- saves the registration matrix to this file instead of the automatically generated '{cloud path}/{cloud name}_REGISTRATION_MATRIX.txt'
 			- the filename is used as is: no timestamp and no '.txt' extension are appended
+		- New options -POINT_TO_PLANE and -ROBUST_WEIGHTING {HUBER|CAUCHY|TUKEY} for the -ICP command
+			- see the new 'Error metric' and 'Robust weighting' options of the ICP tool
 		- New option -OUTPUT_INFO_FILE {filename} for the -BEST_FIT_PLANE command
 			- saves the plane information file to this file instead of the automatically generated '{cloud path}/{cloud name}_BEST_FIT_PLANE_INFO.txt'
 			- the filename is used as is: no timestamp and no '.txt' extension are appended
@@ -153,6 +155,10 @@ New features:
 		- can be used to segment a cloud into piecewise constant regions, based on one or several scalar field
 		- based on the paper "Parallel Cut Pursuit for Minimization of the Graph Total Variation" (Raguet et al., 2019)
 
+	- New 'X-ray' rendering mode for point clouds
+		- new sets of global parameters to control the X-ray effect (exposure, background colors, etc.) in the Display Settings dialog
+		- new per-cloud parameters to control the X-ray effect (enable/disable, exposure override) in the cloud properties dialog
+
 New plugins
 
 	- G3 Point: granulometry made simple in CloudCompare
@@ -166,6 +172,10 @@ New plugins
 		
 	- 3D Forest Inventory
 		- previously available as a Python plugin, now a standalone C++ one
+		
+	- FWF: las full waveforms advanced processing
+		- github repository: https://github.com/dgirardeau/qFWF.git
+		- Documentation: https://lidar.univ-rennes.fr/en/fwf
 
 Improvements:
 
@@ -272,6 +282,9 @@ Improvements:
 
 	- PLY files:
 		- loading dialog: new 'Add all' button to add all the unused standard properties to be loaded as scalar fields
+		- slightly smarter auto-fill of the fields to reproduce the previous loading pattern. If 'apply all' was used when loading multiple
+			PLY files at once, even the SF selection will be restored. Else, only the properties selection will be restored, and all available
+			scalar fields will be added. This also fixes an issue when duplicate fields could be populated under certain conditions.
 		- at saving time, CC will not change the internal name of scalar fields that were already present in the input PLY file
 
 	- PCD format:
@@ -396,9 +409,27 @@ Improvements:
 
 	- ICP
 		- new option to define/restrict the scaling range if 'adjust scale' is enabled
+		- when the Fine registration (ICP) tool is canceled after at least one ICP step has been measured, a popup now asks whether to keep the pose of the last measured step (its RMS is shown) or to go back to the pose from before the registration
+		- new 'Error metric' option: 'Point-to-plane' minimizes the distances to the reference surface instead of the distances to the closest points
+			- needs much fewer iterations and is more precise, as the points can slide along the surface
+			- requires normals on the reference cloud (with a reference mesh, the triangles are used), and can't be combined with 'adjust scale'
+			- the transformation constraints (rotation axis, translation components) are applied exactly
+		- new 'Robust weighting' option (Huber, Cauchy or Tukey): at each iteration, the points far from the reference compared to the median distance
+			get a lower weight, so that the outliers (noise, parts that don't overlap, moving objects, etc.) have less influence on the result
+		- the options below 'Final overlap' (error metric, robust weighting, scale adjustment, normals and max thread count) are now in a new 'Advanced' tab
 
 	- Cross Section (clipping box) tool
 		- new 'invert' button to invert the selection (i.e. the 'inside' and 'outside' of the box)
+
+	- Tools > Other > Compute geometric feature:
+		- faster computation of multiple geometric features (only one octree traversal)
+
+	- ASCII loading dialog
+		- the column types set by hand are now kept after changing the number of lines to skip, or when a header line appeared.
+		- CC now warns the user when a file has more columns than it can handle (only the first 512 columns are loaded,
+			the other ones were previously ignored silently)
+		- files with up to 8192 columns can now be loaded (instead of 512). Above 512 columns, the user is first asked to confirm
+			(creating all the columns in the dialog may take a while). Command line mode loads them without asking.
 
 	- Others:
 		- the Subsampling dialog won't allow the user to input sampling modulation parameters if all SF values are the same
@@ -413,14 +444,14 @@ Improvements:
 		- CloudCompare is now built upon Qt 6.
 		- Removed Gamepad support (QGamepad is no longer part of Qt starting from Qt6).
 		- point picking now works on mesh displayed with wireframe
-		- the ASCII loading dialog now warns the user when a file has more columns than it can handle
-			(only the first 512 columns are loaded, the other ones were previously ignored silently)
 		- the PoissonRecon library (used by the Poisson Surface reconstruction plugin) has been updated to version 18.76
 		- dxflib upgraded from version 3.17.0 to 3.26.4
 
 Bug fixes:
 	- ASCII files saved with legacy Mac line endings (a lone CR) were read as a single line, silently loading only one point
 	- the weights derived from normals comparison during ICP registration of 2 clouds could be wrong (the wrong normals were compared)
+		- this could still happen when the reference cloud had more points than the random sampling limit
+	- ICP with a reference mesh, normals and the farthest points removal could crash
 	- editing the Global Shift & Scale information of a polyline would make CC crash
 	- segmenting a cloud with polylines depending on it but not directly present below the cloud entity in the DB tree could lead
 		to a crash (warning: now, the polylines will be emptied to prevent a crash)
@@ -482,7 +513,11 @@ Bug fixes:
 		(a VLR can describe at most 341 extra fields, so files with more fields have to use an EVLR).
 		If a file has both, the VLR is used and a warning is issued.
 	- LAS files: an extra field name of 32 characters (the maximum) was loaded with the field description appended to it
+	- LAS files: the VLR data kept in the cloud meta-data (and in each copy of it) was never released
 	- LAS 1.4 files: only the first 341 extra fields could be saved. The others are now saved too, described by an Extra Bytes EVLR.
+	- LAS files: the unused bytes of the Extra Bytes VLR header (the 'reserved' field and the end of the user ID) were saved uninitialized, while the LAS specification requires them to be 0
+	- LAS files: the copy of the VLRs (including the Extra Bytes VLR) made when saving a file was never released
+	- ccViewer: the default OpenGL surface format was set a second time, after the application was created, replacing the one set at startup. It is now set once, as in CloudCompare.
 
 Unresolved anomalies:
 	- 'LAS.vlrs' meta-data items saved in BIN files with any version prior to 2.14.beta cannot be restored anymore due to Qt 6
