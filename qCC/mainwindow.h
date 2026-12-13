@@ -357,6 +357,7 @@ class MainWindow : public QMainWindow
 	void doActionComparePlanes();
 
 	void doActionPromoteCircleToCylinder();
+	void doActionPromoteCircleToDisc();
 
 	void doActionDeleteScanGrids();
 	void doActionSmoothMeshSF();
